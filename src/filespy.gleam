@@ -74,6 +74,7 @@ pub opaque type Builder(a, d, h, s, custom) {
           String,
         ),
     ),
+    name: Option(process.Name(Change(custom))),
   )
 }
 
@@ -81,8 +82,8 @@ pub opaque type Builder(a, d, h, s, custom) {
 ///
 /// Use this with the `add_dir` and `handler` functions to configure the
 /// watcher
-pub fn new() -> Builder(a, NoDirectories, NoHandler, NoInitialState, Nil) {
-  Builder(dirs: [], handler: None, initializer: None)
+pub fn new() -> Builder(a, NoDirectories, NoHandler, NoInitialState, custom) {
+  Builder(dirs: [], handler: None, initializer: None, name: None)
 }
 
 /// Add a directory to watch
@@ -97,10 +98,7 @@ pub fn add_dir(
   builder: Builder(a, d, h, s, custom),
   directory: String,
 ) -> Builder(a, HasDirectories, h, s, custom) {
-  Builder(initializer: builder.initializer, handler: builder.handler, dirs: [
-    directory,
-    ..builder.dirs
-  ])
+  Builder(..builder, dirs: [directory, ..builder.dirs])
 }
 
 /// Add multiple directories at once
@@ -108,11 +106,7 @@ pub fn add_dirs(
   builder: Builder(a, d, h, s, custom),
   directories: List(String),
 ) -> Builder(a, HasDirectories, h, s, custom) {
-  Builder(
-    initializer: builder.initializer,
-    handler: builder.handler,
-    dirs: list.append(directories, builder.dirs),
-  )
+  Builder(..builder, dirs: list.append(directories, builder.dirs))
 }
 
 /// Set the handler
@@ -161,11 +155,7 @@ pub fn set_actor_handler(
   builder: Builder(a, d, NoHandler, s, custom),
   handler: ActorHandler(a, custom),
 ) -> Builder(a, d, HasHandler, s, custom) {
-  Builder(
-    initializer: builder.initializer,
-    dirs: builder.dirs,
-    handler: Some(handler),
-  )
+  Builder(..builder, handler: Some(handler))
 }
 
 /// Set the initial state
@@ -178,8 +168,7 @@ pub fn set_initial_state(
   state: a,
 ) -> Builder(a, d, h, HasInitialState, custom) {
   Builder(
-    dirs: builder.dirs,
-    handler: builder.handler,
+    ..builder,
     initializer: Some(fn(self: process.Subject(Change(custom))) -> Result(
       actor.Initialised(a, Change(custom), process.Subject(Change(custom))),
       String,
@@ -187,6 +176,14 @@ pub fn set_initial_state(
       Ok(actor.initialised(state) |> actor.returning(self))
     }),
   )
+}
+
+/// Set the name for the actor to be registered under
+pub fn set_name(
+  builder: Builder(a, d, h, s, custom),
+  name: process.Name(Change(custom)),
+) -> Builder(a, d, h, s, custom) {
+  Builder(..builder, name: Some(name))
 }
 
 /// Set the initializer
@@ -202,11 +199,7 @@ pub fn set_initializer(
       String,
     ),
 ) -> Builder(a, d, h, HasInitialState, custom) {
-  Builder(
-    dirs: builder.dirs,
-    handler: builder.handler,
-    initializer: Some(initializer),
-  )
+  Builder(..builder, initializer: Some(initializer))
 }
 
 @external(erlang, "fs", "start_link")
@@ -246,23 +239,28 @@ fn charlist_decoder() -> decode.Decoder(String) {
 
 /// Decode `fs` events. Return type is `#(Pid, FileEvent, #(Path, List(Event)))`.
 fn change_decoder() {
-  use pid <- decode.field(0, decode.dynamic)
-  use file_event <- decode.field(1, decode.dynamic)
-  use all_events <- decode.field(2, {
+  use _pid <- decode.field(0, decode.dynamic)
+  use _file_event <- decode.field(1, decode.dynamic)
+  use #(path, events) <- decode.field(2, {
     use path <- decode.field(0, charlist_decoder())
     use events <- decode.field(1, decode.list(of: event_decoder()))
     decode.success(#(path, events))
   })
-  decode.success(#(pid, file_event, all_events))
+  decode.success(Change(path:, events:))
+}
+
+fn custom_decoder() -> decode.Decoder(Change(custom)) {
+  use _atom <- decode.field(0, atom.decoder())
+  use custom <- decode.field(1, decode.dynamic)
+  decode.success(coerce(custom))
 }
 
 /// Get a `Selector` which can be used to select for filesystem events.
 pub fn selector() -> process.Selector(Change(custom)) {
   use event <- process.select_other(process.new_selector())
-  case decode.run(event, change_decoder()) {
-    Ok(#(_pid, _, #(path, events))) -> Change(path:, events:)
-    _ -> Change(path: "", events: [])
-  }
+
+  decode.run(event, decode.one_of(custom_decoder(), [change_decoder()]))
+  |> result.unwrap(Change(path: "", events: []))
 }
 
 /// Start an actor which will receive filesystem events
@@ -294,7 +292,8 @@ pub fn start(
           fs_subscribe(watcher)
         })
         use a <- result.map(initializer(self))
-        a |> actor.selecting(selector())
+        a
+        |> actor.selecting(selector())
       }
       errs -> {
         list.each(oks, fn(res) {
@@ -306,7 +305,14 @@ pub fn start(
     }
   }
 
-  actor.new_with_initialiser(5000, composed_initializer)
-  |> actor.on_message(handler)
-  |> actor.start()
+  let actor =
+    actor.new_with_initialiser(5000, composed_initializer)
+    |> actor.on_message(handler)
+
+  let named_actor = case builder.name {
+    None -> actor
+    Some(name) -> actor |> actor.named(name)
+  }
+
+  actor.start(named_actor)
 }
